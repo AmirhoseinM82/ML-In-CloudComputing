@@ -1,0 +1,524 @@
+import numpy as np
+import random
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+import heapq
+import os
+
+# تنظیمات بصری نمودارها برای کیفیت بهتر در گزارش
+sns.set_theme(style="whitegrid", palette="muted")
+
+
+# ==========================================
+# بخش جدید: شبیه‌ساز آفلاین EDF برای وظایف سخت
+# ==========================================
+def generate_offline_edf_schedule(hard_tasks, sim_window=500):
+    """
+    این تابع یک شبیه‌ساز Tick-by-Tick برای الگوریتم EDF وقفه پذیر است.
+    وظایف سخت را در یک پنجره زمانی آفلاین شبیه‌سازی کرده و تضمین می‌کند هیچ موعد زمانی از دست نمی‌رود.
+    خروجی این تابع همان "ارائه یک زمانبندی" خواسته شده در پروژه است.
+    """
+    schedule_log = []
+    ready_queue = []
+    next_arrival = {t.task_id: 0 for t in hard_tasks}
+    job_counters = {t.task_id: 1 for t in hard_tasks}
+
+    for current_time in range(sim_window):
+        # ۱. بررسی ورود نمونه‌های جدید (Jobs) از وظایف متناوب
+        for t in hard_tasks:
+            if current_time == next_arrival[t.task_id]:
+                abs_deadline = current_time + t.period
+                ready_queue.append({
+                    'task_id': t.task_id,
+                    'rem_time': t.execution_time,
+                    'abs_deadline': abs_deadline,
+                    'job_id': f"J{job_counters[t.task_id]}"
+                })
+                next_arrival[t.task_id] += t.period
+                job_counters[t.task_id] += 1
+
+        # ۲. بررسی از دست رفتن موعد زمانی (Deadline Miss)
+        for job in ready_queue:
+            if current_time >= job['abs_deadline'] and job['rem_time'] > 0:
+                # اگر در عمل ددلاینی از دست برود (که با U <= 1 نباید برود)
+                return False, []
+
+        # ۳. انتخاب وظیفه بر اساس EDF (نزدیک‌ترین موعد زمانی مطلق)
+        if ready_queue:
+            # مرتب‌سازی بر اساس Absolute Deadline
+            ready_queue.sort(key=lambda x: x['abs_deadline'])
+            executing_job = ready_queue[0]
+
+            schedule_log.append({
+                'Time': current_time,
+                'Task_ID': executing_job['task_id'],
+                'Job_ID': executing_job['job_id'],
+                'Remaining_C': executing_job['rem_time'] - 1,
+                'Abs_Deadline': executing_job['abs_deadline']
+            })
+
+            executing_job['rem_time'] -= 1
+
+            # خروج از صف در صورت اتمام اجرا
+            if executing_job['rem_time'] == 0:
+                ready_queue.pop(0)
+        else:
+            schedule_log.append({
+                'Time': current_time,
+                'Task_ID': 'IDLE',
+                'Job_ID': '-',
+                'Remaining_C': 0,
+                'Abs_Deadline': '-'
+            })
+
+    return True, schedule_log
+
+
+# ==========================================
+# بخش ۱: تعاریف کلاس‌ها (Models)
+# ==========================================
+
+class HardTask:
+    def __init__(self, task_id, execution_time, period):
+        self.task_id = task_id
+        self.execution_time = execution_time
+        self.period = period
+        self.deadline = period
+        self.utilization = execution_time / period
+
+
+class SoftTask:
+    def __init__(self, task_id, arrival_time, execution_time, deadline_relative, origin_device):
+        self.task_id = task_id
+        self.arrival_time = arrival_time
+        self.execution_time = execution_time
+        self.deadline_relative = deadline_relative
+        self.absolute_deadline = arrival_time + deadline_relative
+        self.origin_device = origin_device
+
+
+class IoTDevice:
+    def __init__(self, device_id):
+        self.device_id = device_id
+        self.hard_tasks = []
+        self.soft_tasks_stream = []
+        self.u_hard = 0.0
+        self.u_server = 0.0
+        self.is_hard_schedulable = False
+        self.offline_schedule_log = []  # ذخیره لاگ زمانبندی آفلاین
+
+    def assign_hard_tasks(self, tasks):
+        self.hard_tasks = tasks
+        self.u_hard = sum(t.utilization for t in tasks)
+        self.u_server = max(0.01, 1.0 - self.u_hard)
+
+        # بررسی تئوری
+        theoretical_check = self.u_hard <= 1.0
+
+        # بررسی عملی و تولید زمان‌بندی (اضافه شده برای رفع ایراد)
+        if theoretical_check:
+            practical_check, schedule = generate_offline_edf_schedule(self.hard_tasks, sim_window=500)
+            self.is_hard_schedulable = practical_check
+            self.offline_schedule_log = schedule
+        else:
+            self.is_hard_schedulable = False
+
+    def assign_soft_tasks(self, tasks):
+        self.soft_tasks_stream = tasks
+
+
+class EdgeServer:
+    def __init__(self, server_id, speed_factor):
+        self.server_id = server_id
+        self.speed_factor = speed_factor
+
+
+# ==========================================
+# بخش ۲: تولید داده و سناریوها (Generators)
+# ==========================================
+
+def uunifast(n, u_total):
+    utilizations = []
+    sum_u = u_total
+    for i in range(1, n):
+        next_sum_u = sum_u * (np.random.random() ** (1.0 / (n - i)))
+        utilizations.append(sum_u - next_sum_u)
+        sum_u = next_sum_u
+    utilizations.append(sum_u)
+    return utilizations
+
+
+def generate_scenario(scenario_name, num_iot, num_edge, hard_tasks_per_iot, simulation_time):
+    print(f"--- در حال تولید داده برای {scenario_name} ---")
+    edge_servers = [EdgeServer(f"Edge_{i}", round(random.uniform(1.5, 4.0), 2)) for i in range(num_edge)]
+    iot_devices = []
+
+    for i in range(num_iot):
+        dev = IoTDevice(f"IoT_{i}")
+
+        valid_hard_tasks = False
+        while not valid_hard_tasks:
+            target_u = random.uniform(0.4, 0.75)
+            u_list = uunifast(hard_tasks_per_iot, target_u)
+            hard_tasks = []
+            total_u_temp = 0
+
+            for j, u in enumerate(u_list):
+                period = random.randint(20, 200)
+                c = max(1, int(np.round(period * u)))
+                if c >= period: c = period - 1
+                task = HardTask(f"{dev.device_id}_H_{j}", c, period)
+                hard_tasks.append(task)
+                total_u_temp += task.utilization
+
+            # گارانتی ریاضی + گارانتی شبیه‌سازی آفلاین
+            if total_u_temp <= 1.0:
+                dev.assign_hard_tasks(hard_tasks)
+                if dev.is_hard_schedulable:
+                    valid_hard_tasks = True
+
+        soft_tasks = []
+        curr_time = 0
+        mean_interarrival = random.randint(15, 40)
+        task_idx = 0
+        while curr_time < simulation_time:
+            inter_arrival = int(np.random.exponential(mean_interarrival))
+            curr_time += max(1, inter_arrival)
+            if curr_time > simulation_time: break
+
+            exec_time = random.randint(5, 25)
+            deadline_rel = exec_time * random.uniform(1.5, 5.0)
+            soft_tasks.append(
+                SoftTask(f"{dev.device_id}_S_{task_idx}", curr_time, exec_time, deadline_rel, dev.device_id))
+            task_idx += 1
+
+        dev.assign_soft_tasks(soft_tasks)
+        iot_devices.append(dev)
+
+    return iot_devices, edge_servers
+
+
+# ==========================================
+# بخش ۳: شبیه‌ساز دقیق سیستم آنلاین (Global Simulator)
+# ==========================================
+
+class GlobalSimulator:
+    def __init__(self, iot_devices, edge_servers, sim_time, comm_delay=5):
+        self.iot_devices = {d.device_id: d for d in iot_devices}
+        self.edge_servers = edge_servers
+        self.sim_time = sim_time
+        self.comm_delay = comm_delay
+        self.all_soft_tasks = []
+
+        index = 0
+        for d in iot_devices:
+            for t in d.soft_tasks_stream:
+                self.all_soft_tasks.append((t, index))
+                index += 1
+
+    def run(self, decisions_dict):
+        results = []
+        local_queues = {d_id: [] for d_id in self.iot_devices.keys()}
+        edge_queues = {i: [] for i in range(len(self.edge_servers))}
+
+        for task, _ in self.all_soft_tasks:
+            decision = decisions_dict.get(task.task_id, -1)
+            if decision == -1:
+                local_queues[task.origin_device].append(task)
+            else:
+                edge_queues[decision].append(task)
+
+        max_soft_finish_time = 0.0
+
+        for d_id, queue in local_queues.items():
+            queue.sort(key=lambda x: x.arrival_time)
+            dev = self.iot_devices[d_id]
+            d_k_prev = 0.0
+
+            for task in queue:
+                virtual_start = max(task.arrival_time, d_k_prev)
+                virtual_deadline = virtual_start + (task.execution_time / dev.u_server)
+                d_k_prev = virtual_deadline
+
+                finish_time = virtual_deadline
+                max_soft_finish_time = max(max_soft_finish_time, finish_time)
+
+                tardiness = max(0, finish_time - task.absolute_deadline)
+                qos = 1.0 if tardiness <= 0 else max(0.0, 1.0 - (tardiness / task.deadline_relative))
+
+                results.append({
+                    "task_id": task.task_id, "device_id": task.origin_device, "decision": "Local (ITBS)",
+                    "finish_time": finish_time, "tardiness": tardiness, "qos": qos,
+                    "is_schedulable": tardiness <= 0, "is_offloaded": False
+                })
+
+        for s_idx, queue in edge_queues.items():
+            server = self.edge_servers[s_idx]
+            for t in queue:
+                t.edge_arrival = t.arrival_time + self.comm_delay
+
+            queue.sort(key=lambda x: x.edge_arrival)
+            time_cursor = 0.0
+            ready_queue = []
+            task_idx = 0
+
+            while task_idx < len(queue) or ready_queue:
+                while task_idx < len(queue) and queue[task_idx].edge_arrival <= time_cursor:
+                    heapq.heappush(ready_queue,
+                                   (queue[task_idx].absolute_deadline, id(queue[task_idx]), queue[task_idx]))
+                    task_idx += 1
+
+                if not ready_queue:
+                    time_cursor = queue[task_idx].edge_arrival
+                    continue
+
+                _, _, current_task = heapq.heappop(ready_queue)
+                exec_duration = current_task.execution_time / server.speed_factor
+                finish_at_edge = time_cursor + exec_duration
+                finish_time = finish_at_edge + self.comm_delay
+
+                time_cursor = finish_at_edge
+                max_soft_finish_time = max(max_soft_finish_time, finish_time)
+
+                tardiness = max(0, finish_time - current_task.absolute_deadline)
+                qos = 1.0 if tardiness <= 0 else max(0.0, 1.0 - (tardiness / current_task.deadline_relative))
+
+                results.append({
+                    "task_id": current_task.task_id, "device_id": current_task.origin_device,
+                    "decision": f"Edge_{s_idx}",
+                    "finish_time": finish_time, "tardiness": tardiness, "qos": qos,
+                    "is_schedulable": tardiness <= 0, "is_offloaded": True
+                })
+
+        system_makespan = max_soft_finish_time
+        return results, system_makespan
+
+
+# ==========================================
+# بخش ۴: الگوریتم‌های پایه (Baselines)
+# ==========================================
+
+def run_baseline_itbs(simulator):
+    decisions = {task.task_id: -1 for task, _ in simulator.all_soft_tasks}
+    return simulator.run(decisions)
+
+
+def run_baseline_ga(simulator, pop_size=20, generations=10):
+    tasks_list = simulator.all_soft_tasks
+    num_genes = len(tasks_list)
+    if num_genes == 0: return [], 0
+    num_servers = len(simulator.edge_servers)
+    gene_options = [-1] + list(range(num_servers))
+
+    population = [[random.choice(gene_options) for _ in range(num_genes)] for _ in range(pop_size)]
+
+    def evaluate(chrom):
+        decisions = {tasks_list[i][0].task_id: chrom[i] for i in range(num_genes)}
+        results, _ = simulator.run(decisions)
+        return sum(r['qos'] for r in results) / num_genes
+
+    for gen in range(generations):
+        fitness_scores = [evaluate(chrom) for chrom in population]
+        best_idx = np.argmax(fitness_scores)
+        new_population = [population[best_idx].copy()]
+
+        def tournament_selection():
+            participants = random.sample(list(range(pop_size)), 3)
+            best = max(participants, key=lambda idx: fitness_scores[idx])
+            return population[best]
+
+        while len(new_population) < pop_size:
+            p1 = tournament_selection()
+            p2 = tournament_selection()
+            cut = random.randint(1, num_genes - 1)
+            child = p1[:cut] + p2[cut:]
+            for i in range(num_genes):
+                if random.random() < 0.05:
+                    child[i] = random.choice(gene_options)
+            new_population.append(child)
+        population = new_population
+
+    fitness_scores = [evaluate(chrom) for chrom in population]
+    best_idx = np.argmax(fitness_scores)
+    best_chrom = population[best_idx]
+    final_decisions = {tasks_list[i][0].task_id: best_chrom[i] for i in range(num_genes)}
+
+    return simulator.run(final_decisions)
+
+
+# ==========================================
+# بخش ۵: تولید خروجی‌ها (جداول و لاگ‌ها)
+# ==========================================
+
+def export_tasks_and_schedules(iot_devices_map):
+    all_tasks_data = []
+
+    # استخراج لاگ زمان‌بندی آفلاین فقط برای یک دستگاه نمونه (برای جلوگیری از حجم زیاد فایل)
+    # شما در گزارش پروژه می‌توانید به این فایل استناد کنید.
+    sample_device_schedule = None
+    sample_device_name = ""
+
+    for scenario_name, iot_devices in iot_devices_map.items():
+        for dev in iot_devices:
+            if sample_device_schedule is None and len(dev.offline_schedule_log) > 0:
+                sample_device_schedule = dev.offline_schedule_log
+                sample_device_name = dev.device_id
+
+            for h_task in dev.hard_tasks:
+                all_tasks_data.append({
+                    "Scenario": scenario_name, "Device_ID": dev.device_id, "Task_Type": "Hard Periodic",
+                    "Task_ID": h_task.task_id, "Arrival_Time": "-", "Execution_Time": h_task.execution_time,
+                    "Deadline": h_task.deadline, "Period": h_task.period, "Utilization": round(h_task.utilization, 3)
+                })
+
+            for s_task in dev.soft_tasks_stream:
+                all_tasks_data.append({
+                    "Scenario": scenario_name, "Device_ID": dev.device_id, "Task_Type": "Soft Aperiodic",
+                    "Task_ID": s_task.task_id, "Arrival_Time": s_task.arrival_time,
+                    "Execution_Time": s_task.execution_time,
+                    "Deadline": s_task.absolute_deadline, "Period": "-", "Utilization": "-"
+                })
+
+    # ذخیره جدول وظایف
+    pd.DataFrame(all_tasks_data).to_csv("Tasks_Specifications.csv", index=False, encoding='utf-8-sig')
+    print("✅ جدول مشخصات وظایف ذخیره شد.")
+
+    # ذخیره لاگ زمان‌بندی نمونه
+    if sample_device_schedule:
+        pd.DataFrame(sample_device_schedule).to_csv(f"Offline_Schedule_Sample_{sample_device_name}.csv", index=False)
+        print(f"✅ فایل لاگ اثبات زمان‌بندی آفلاین برای {sample_device_name} تولید شد.")
+
+
+# ==========================================
+# بخش ۶: تحلیل و رسم نمودارها
+# ==========================================
+
+def save_and_plot(all_results, all_iot_devices_map):
+    df = pd.DataFrame(all_results)
+
+    plt.figure(figsize=(10, 6))
+    sns.barplot(x="Scenario", y="Avg_QoS", hue="Method", data=df, palette="viridis")
+    plt.title("System Average Quality of Service (QoS) across Scenarios")
+    plt.ylabel("Average QoS (0.0 to 1.0)")
+    plt.ylim(0, 1.1)
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("1_System_Avg_QoS.png", dpi=300)
+    plt.close()
+
+    plt.figure(figsize=(10, 6))
+    raw_df = pd.concat([item["RawData"] for item in all_results], ignore_index=True)
+    sns.boxplot(x="Scenario", y="qos", hue="Method", data=raw_df, palette="Set2")
+    plt.title("Task Quality of Service Distribution")
+    plt.ylabel("Task QoS")
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("2_Tasks_QoS_Distribution.png", dpi=300)
+    plt.close()
+
+    plt.figure(figsize=(10, 6))
+    sns.barplot(x="Scenario", y="System_Makespan", hue="Method", data=df, palette="magma")
+    plt.title("System Makespan (Time to Complete All Tasks)")
+    plt.ylabel("Makespan (Time Units)")
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("3_System_Makespan.png", dpi=300)
+    plt.close()
+
+    plt.figure(figsize=(10, 6))
+    sns.barplot(x="Scenario", y="Schedulability_Rate", hue="Method", data=df, palette="Blues")
+    plt.title("Soft Tasks Schedulability Rate (%)")
+    plt.ylabel("Schedulability (%)")
+    plt.ylim(0, 105)
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("4_Soft_Schedulability.png", dpi=300)
+    plt.close()
+
+    plt.figure(figsize=(10, 6))
+    pivot_df = df[['Scenario', 'Method', 'Offload_Ratio']].copy()
+    pivot_df['Local_Ratio'] = 100 - pivot_df['Offload_Ratio']
+    ga_df = pivot_df[pivot_df['Method'] == 'Base 1: GA'].set_index('Scenario')
+    ga_df[['Local_Ratio', 'Offload_Ratio']].plot(kind='bar', stacked=True, color=['#7ea16b', '#c76b6b'],
+                                                 figsize=(10, 6))
+    plt.title("Ratio of Offloaded vs Local Tasks (GA Method)")
+    plt.ylabel("Percentage (%)")
+    plt.legend(["Local Execution (ITBS)", "Edge Offloading"], loc='upper right')
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("5_Offload_Vs_Local_Ratio.png", dpi=300)
+    plt.close()
+
+    hard_data = []
+    for scenario_name, iot_list in all_iot_devices_map.items():
+        rate = sum(1 for d in iot_list if d.is_hard_schedulable) / len(iot_list) * 100
+        hard_data.append({"Scenario": scenario_name, "Hard Schedulability (%)": rate})
+
+    plt.figure(figsize=(8, 5))
+    sns.barplot(x="Scenario", y="Hard Schedulability (%)", data=pd.DataFrame(hard_data), color="seagreen")
+    plt.title("Hard Tasks Offline Schedulability Rate (Practical EDF Proof)")
+    plt.ylim(0, 110)
+    plt.xticks(rotation=15)
+    plt.tight_layout()
+    plt.savefig("6_Hard_Schedulability.png", dpi=300)
+    plt.close()
+
+    print("✅ تمامی نمودارها با موفقیت تولید شدند.")
+
+
+# ==========================================
+# بدنه اصلی (Main Execution)
+# ==========================================
+
+if __name__ == "__main__":
+    SIMULATION_TIME = 2000
+    summary_results = []
+    iot_devices_map = {}
+
+    scenarios_to_run = [
+        {"name": "Scen_A (30 IoT, 5 Edge)", "iot": 30, "edge": 5},
+        {"name": "Scen_B (100 IoT, 1 Edge)", "iot": 100, "edge": 1},
+        {"name": "Scen_B (100 IoT, 5 Edge)", "iot": 100, "edge": 5},
+        {"name": "Scen_B (100 IoT, 10 Edge)", "iot": 100, "edge": 10}
+    ]
+
+    for sc in scenarios_to_run:
+        s_name = sc["name"]
+        iot_devs, edge_srvs = generate_scenario(s_name, num_iot=sc["iot"], num_edge=sc["edge"], hard_tasks_per_iot=20,
+                                                simulation_time=SIMULATION_TIME)
+        iot_devices_map[s_name] = iot_devs
+
+        sim = GlobalSimulator(iot_devs, edge_srvs, SIMULATION_TIME)
+
+        print(f"[{s_name}] در حال اجرای Baseline 2 (Pure ITBS)...")
+        res_itbs, makespan_itbs = run_baseline_itbs(sim)
+
+        print(f"[{s_name}] در حال اجرای Baseline 1 (Genetic Algorithm)...")
+        res_ga, makespan_ga = run_baseline_ga(sim, pop_size=20, generations=10)
+
+        for method, raw_res, sys_makespan in [
+            ("Base 2: Pure ITBS", res_itbs, makespan_itbs),
+            ("Base 1: GA", res_ga, makespan_ga)
+        ]:
+            df_raw = pd.DataFrame(raw_res)
+            df_raw["Scenario"] = s_name
+            df_raw["Method"] = method
+
+            summary_results.append({
+                "Scenario": s_name,
+                "Method": method,
+                "Avg_QoS": df_raw["qos"].mean() if not df_raw.empty else 0,
+                "System_Makespan": sys_makespan,
+                "Schedulability_Rate": (df_raw["is_schedulable"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
+                "Offload_Ratio": (df_raw["is_offloaded"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
+                "RawData": df_raw
+            })
+
+    print("\n--- در حال تولید فایل‌ها و نمودارها ---")
+    export_tasks_and_schedules(iot_devices_map)
+    save_and_plot(summary_results, iot_devices_map)
+
+    print("\n--- خلاصه نتایج متریک‌های ارزیابی ---")
+    df_summary = pd.DataFrame(summary_results).drop(columns=['RawData'])
+    print(df_summary.to_string(index=False))

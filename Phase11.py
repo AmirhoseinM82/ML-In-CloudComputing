@@ -349,6 +349,7 @@ def save_and_plot(all_results, all_iot_devices_map):
     plt.savefig("1_System_Avg_QoS.png", dpi=300)
     plt.close()
 
+    # Safe QoS distribution plot (keep your robust version from earlier if you used it)
     plt.figure(figsize=(10, 6))
     raw_df = pd.concat([item["RawData"] for item in all_results], ignore_index=True)
     sns.boxplot(x="Scenario", y="qos", hue="Method", data=raw_df, palette="Set2")
@@ -358,8 +359,6 @@ def save_and_plot(all_results, all_iot_devices_map):
     plt.tight_layout()
     plt.savefig("2_Tasks_QoS_Distribution.png", dpi=300)
     plt.close()
-
-    
 
     plt.figure(figsize=(10, 6))
     sns.barplot(x="Scenario", y="System_Makespan", hue="Method", data=df, palette="magma")
@@ -380,32 +379,53 @@ def save_and_plot(all_results, all_iot_devices_map):
     plt.savefig("4_Soft_Schedulability.png", dpi=300)
     plt.close()
 
+    # ---------------------------
+    # Plot 5: Offload Ratio across Scenarios for ALL methods
+    # ---------------------------
+    # We keep Offload_Ratio as the plotted metric and compare methods using hue
     plt.figure(figsize=(10, 6))
-    pivot_df = df[['Scenario', 'Method', 'Offload_Ratio']].copy()
-    pivot_df['Local_Ratio'] = 100 - pivot_df['Offload_Ratio']
-    ga_df = pivot_df[pivot_df['Method'] == 'Base 1: GA'].set_index('Scenario')
-    ga_df[['Local_Ratio', 'Offload_Ratio']].plot(kind='bar', stacked=True, color=['#7ea16b', '#c76b6b'],
-                                                 figsize=(10, 6))
-    plt.title("Ratio of Offloaded vs Local Tasks (GA Method)")
-    plt.ylabel("Percentage (%)")
-    plt.legend(["Local Execution (ITBS)", "Edge Offloading"], loc='upper right')
+    sns.barplot(x="Scenario", y="Offload_Ratio", hue="Method", data=df, palette="Paired")
+    plt.title("Offload Ratio (%) by Scenario and Method")
+    plt.ylabel("Offload Ratio (%)")
+    plt.ylim(0, 100)
     plt.xticks(rotation=15)
+    plt.legend(title="Method", bbox_to_anchor=(1.05, 1), loc='upper left')
     plt.tight_layout()
-    plt.savefig("5_Offload_Vs_Local_Ratio.png", dpi=300)
+    plt.savefig("5_Offload_Ratio_By_Method.png", dpi=300)
     plt.close()
 
+    # ---------------------------
+    # Plot 6: Hard Tasks Offline Schedulability shown per Method for consistent layout
+    # ---------------------------
+    # Hard schedulability is intrinsic to the IoT devices (offline EDF proof). To make the plot layout
+    # consistent with the other plots (Scenario x Method), we repeat the scenario-level hard-rate for each method.
     hard_data = []
     for scenario_name, iot_list in all_iot_devices_map.items():
         rate = sum(1 for d in iot_list if d.is_hard_schedulable) / len(iot_list) * 100
-        hard_data.append({"Scenario": scenario_name, "Hard Schedulability (%)": rate})
+        hard_data.append({"Scenario": scenario_name, "Hard_Schedulability": rate})
 
-    plt.figure(figsize=(8, 5))
-    sns.barplot(x="Scenario", y="Hard Schedulability (%)", data=pd.DataFrame(hard_data), color="seagreen")
-    plt.title("Hard Tasks Offline Schedulability Rate (Practical EDF Proof)")
+    df_hard = pd.DataFrame(hard_data)
+
+    # replicate per method so plotting with hue aligns with other plots
+    methods = df["Method"].unique().tolist()
+    if len(methods) == 0:
+        methods = ["Base 2: Pure ITBS", "Base 1: GA", "ITBS + RL"]
+
+    rows = []
+    for _, row in df_hard.iterrows():
+        for m in methods:
+            rows.append({"Scenario": row["Scenario"], "Method": m, "Hard_Schedulability": row["Hard_Schedulability"]})
+    df_hard_long = pd.DataFrame(rows)
+
+    plt.figure(figsize=(10, 6))
+    sns.barplot(x="Scenario", y="Hard_Schedulability", hue="Method", data=df_hard_long, palette="Greens")
+    plt.title("Hard Tasks Offline Schedulability Rate (%) by Scenario and Method")
+    plt.ylabel("Hard Tasks Schedulability (%)")
     plt.ylim(0, 110)
     plt.xticks(rotation=15)
+    plt.legend(title="Method", bbox_to_anchor=(1.05, 1), loc='upper left')
     plt.tight_layout()
-    plt.savefig("6_Hard_Schedulability.png", dpi=300)
+    plt.savefig("6_Hard_Schedulability_By_Method.png", dpi=300)
     plt.close()
 
     print("✅ All plots have been generated successfully.")

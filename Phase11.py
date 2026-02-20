@@ -8,311 +8,14 @@ import os
 import torch
 import torch.nn as nn
 import torch.optim as optim
-# تنظیمات بصری نمودارها برای کیفیت بهتر در گزارش
+
+# Visual settings for plots to improve report quality
 sns.set_theme(style="whitegrid", palette="muted")
 
 
-# -----------------------
-# Policy Network (small MLP)
-# -----------------------
-class PolicyNet(nn.Module):
-    def __init__(self, input_dim, hidden_dim, output_dim):
-        super(PolicyNet, self).__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim//2),
-            nn.ReLU(),
-            nn.Linear(hidden_dim//2, output_dim)
-        )
-
-    def forward(self, x):
-        logits = self.net(x)
-        return logits  # we'll apply softmax outside when sampling
-
-
-# -----------------------
-# Helper: build state vector for a soft task
-# -----------------------
-def build_task_state(task, device_obj, edge_servers, sim_time):
-    # simple normalization; adjust if you change ranges
-    max_exec = 50.0
-    max_dead_mult = 200.0
-    max_arrival = sim_time
-    avg_edge_speed = np.mean([s.speed_factor for s in edge_servers]) if edge_servers else 1.0
-
-    s = np.array([
-        min(task.execution_time / max_exec, 1.0),
-        min(task.deadline_relative / max_dead_mult, 1.0),
-        min(task.arrival_time / max_arrival, 1.0),
-        min(device_obj.u_hard, 1.0),
-        min(device_obj.u_server, 1.0),
-        min(avg_edge_speed / 5.0, 1.0),  # assume speeds up to ~5
-        0.0  # reserved for future features (e.g., queue_len)
-    ], dtype=np.float32)
-    return s
-
-
-# -----------------------
-# Episode rollout (policy acts sequentially on tasks)
-# -----------------------
-def rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0):
-    """
-    Returns:
-      decisions_dict, log_probs_list, probs_record
-    """
-    tasks_list = simulator.all_soft_tasks  # list of (SoftTask, idx)
-    decisions = {}
-    log_probs = []
-    probs_record = []
-
-    input_dim = 7
-    for (task, _) in tasks_list:
-        dev = device_map[task.origin_device]
-        state_vec = build_task_state(task, dev, simulator.edge_servers, sim_time)
-        state_t = torch.from_numpy(state_vec).unsqueeze(0)  # shape [1, input_dim]
-        logits = policy_net(state_t)  # shape [1, num_actions]
-
-        # create distribution (batch of size 1)
-        m = torch.distributions.Categorical(logits=logits)
-
-        # get probs for potential logging (numpy)
-        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy().flatten()
-        probs_record.append(probs)
-
-        # choose action (epsilon-greedy)
-        num_actions = logits.shape[-1]
-        if epsilon > 0.0 and random.random() < epsilon:
-            action = random.randrange(num_actions)
-        else:
-            # sample from the policy distribution
-            action = int(m.sample().item())
-
-        # compute log prob ALWAYS from the distribution, using a 1-D tensor for shape stability
-        action_tensor = torch.tensor([action], dtype=torch.long, device=logits.device)
-        logp = m.log_prob(action_tensor)  # returns shape [1]
-        logp = logp.squeeze()  # make it a 0-D tensor (scalar), consistent
-
-        # map action: 0 -> local (-1 for simulator), 1..N -> server index (action-1)
-        if action == 0:
-            decisions[task.task_id] = -1
-        else:
-            decisions[task.task_id] = action - 1
-
-        log_probs.append(logp)
-
-    return decisions, log_probs, probs_record
-
-
-# -----------------------
-# Reward function (episode-level)
-# -----------------------
-def compute_episode_reward(results, makespan, sim_time,
-                           lambda_off=0.2, lambda_mk=0.01):
-    if len(results) == 0:
-        return 0.0
-    avg_qos = np.mean([r['qos'] for r in results])
-    offload_ratio = np.mean([1.0 if r['is_offloaded'] else 0.0 for r in results])
-    norm_mk = makespan / float(sim_time)
-    reward = avg_qos - lambda_off * offload_ratio - lambda_mk * norm_mk
-    return reward, avg_qos, offload_ratio, norm_mk
-
-
-# -----------------------
-# Training loop (REINFORCE)
-# -----------------------
-def train_policy_on_simulator(simulator, device_map, sim_time,
-                              policy_net=None,
-                              episodes=300, batch_size=8,
-                              gamma=0.99, lr=1e-3,
-                              save_path="rl_policy.pt",
-                              print_every=20,
-                              lambda_off=0.2, lambda_mk=0.01,
-                              eps_start=0.2, eps_end=0.0, eps_decay=0.995):
-    num_actions = len(simulator.edge_servers) + 1
-    input_dim = 7
-    if policy_net is None:
-        policy_net = PolicyNet(input_dim=input_dim, hidden_dim=128, output_dim=num_actions)
-
-    optimizer = optim.Adam(policy_net.parameters(), lr=lr)
-    running_baseline = None
-    epsilon = eps_start
-
-    for ep in range(1, episodes + 1):
-        # rollout
-        decisions, log_probs, _ = rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=epsilon)
-
-        # If there were no soft tasks, skip update
-        if len(log_probs) == 0:
-            # still might want to evaluate simulator or decay epsilon
-            epsilon = max(eps_end, epsilon * eps_decay)
-            if ep % print_every == 0 or ep == 1:
-                print(f"[RL] Ep {ep}/{episodes}  skipped (no soft tasks).")
-            continue
-
-        # run sim with decisions
-        results, makespan = simulator.run(decisions)
-
-        reward, avg_qos, offload_ratio, norm_mk = compute_episode_reward(results, makespan, sim_time,
-                                                                         lambda_off=lambda_off, lambda_mk=lambda_mk)
-
-        # baseline for variance reduction (running average)
-        if running_baseline is None:
-            running_baseline = reward
-        else:
-            running_baseline = 0.9 * running_baseline + 0.1 * reward
-
-        advantage = reward - running_baseline
-
-        # Ensure we have a tensor of log_probs stacked (each is 0-D tensor) and compute loss
-        log_prob_tensor = torch.stack([lp for lp in log_probs])  # shape [N]
-        loss = - advantage * log_prob_tensor.sum()
-
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-
-        # decay epsilon
-        epsilon = max(eps_end, epsilon * eps_decay)
-
-        if ep % print_every == 0 or ep == 1:
-            print(f"[RL] Ep {ep}/{episodes}  reward={reward:.4f}  avgQoS={avg_qos:.4f} offload%={100*offload_ratio:.1f} makespan={makespan:.1f}")
-
-    # save model
-    torch.save(policy_net.state_dict(), save_path)
-    print(f"[RL] policy saved to {save_path}")
-    return policy_net
-
-# -----------------------
-# Evaluate trained policy (single eval)
-# -----------------------
-def evaluate_policy(policy_net, simulator, device_map, sim_time, n_runs=5):
-    all_results = []
-    all_metrics = []
-    for r in range(n_runs):
-        decisions, _, _ = rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0)
-        results, makespan = simulator.run(decisions)
-        reward, avg_qos, offload_ratio, norm_mk = compute_episode_reward(results, makespan, sim_time)
-        all_results.append(pd.DataFrame(results))
-        all_metrics.append({
-            "Avg_QoS": avg_qos,
-            "Offload_Ratio": offload_ratio * 100.0,
-            "Makespan": makespan,
-            "Reward": reward,
-            "NumTasks": len(results)
-        })
-    df_metrics = pd.DataFrame(all_metrics)
-    return all_results, df_metrics.mean().to_dict()
-
-
-# -----------------------
-# Integration helper: for a scenario, train & evaluate & return summary
-# -----------------------
-def run_rl_for_scenario(s_name, iot_devs, edge_srvs, sim_time,
-                        train_episodes=200, save_model_dir="models_rl"):
-    os.makedirs(save_model_dir, exist_ok=True)
-    sim = GlobalSimulator(iot_devs, edge_srvs, sim_time)
-    device_map = {d.device_id: d for d in iot_devs}
-    model_path = os.path.join(save_model_dir, f"policy_{s_name.replace(' ','_')}.pt")
-
-    # create or load policy
-    policy = PolicyNet(input_dim=7, hidden_dim=128, output_dim=len(edge_srvs) + 1)
-    if os.path.exists(model_path):
-        try:
-            policy.load_state_dict(torch.load(model_path))
-            print(f"[RL] Loaded existing model for {s_name}.")
-        except Exception as e:
-            print("[RL] Failed to load model, training new one.", e)
-            policy = train_policy_on_simulator(sim, device_map, sim_time, policy_net=None, episodes=train_episodes, save_path=model_path)
-    else:
-        policy = train_policy_on_simulator(sim, device_map, sim_time, policy_net=None, episodes=train_episodes, save_path=model_path)
-
-    # evaluate
-    raw_res_list, metrics = evaluate_policy(policy, sim, device_map, sim_time, n_runs=3)
-    # combine results for plotting compatibilty with your save_and_plot
-    combined_raw = pd.concat(raw_res_list, ignore_index=True) if raw_res_list else pd.DataFrame()
-    combined_raw["Scenario"] = s_name
-    combined_raw["Method"] = "ITBS + RL"
-
-    summary = {
-        "Scenario": s_name,
-        "Method": "ITBS + RL",
-        "Avg_QoS": metrics["Avg_QoS"] if "Avg_QoS" in metrics else 0,
-        "System_Makespan": metrics["Makespan"] if "Makespan" in metrics else 0,
-        "Schedulability_Rate": (combined_raw["is_schedulable"].sum() / len(combined_raw)) * 100 if not combined_raw.empty else 0,
-        "Offload_Ratio": (combined_raw["is_offloaded"].sum() / len(combined_raw)) * 100 if not combined_raw.empty else 0,
-        "RawData": combined_raw
-    }
-    return summary, sim, policy
-
 
 # ==========================================
-# بخش جدید: شبیه‌ساز آفلاین EDF برای وظایف سخت
-# ==========================================
-def generate_offline_edf_schedule(hard_tasks, sim_window=500):
-    """
-    این تابع یک شبیه‌ساز Tick-by-Tick برای الگوریتم EDF وقفه پذیر است.
-    وظایف سخت را در یک پنجره زمانی آفلاین شبیه‌سازی کرده و تضمین می‌کند هیچ موعد زمانی از دست نمی‌رود.
-    خروجی این تابع همان "ارائه یک زمانبندی" خواسته شده در پروژه است.
-    """
-    schedule_log = []
-    ready_queue = []
-    next_arrival = {t.task_id: 0 for t in hard_tasks}
-    job_counters = {t.task_id: 1 for t in hard_tasks}
-
-    for current_time in range(sim_window):
-        # ۱. بررسی ورود نمونه‌های جدید (Jobs) از وظایف متناوب
-        for t in hard_tasks:
-            if current_time == next_arrival[t.task_id]:
-                abs_deadline = current_time + t.period
-                ready_queue.append({
-                    'task_id': t.task_id,
-                    'rem_time': t.execution_time,
-                    'abs_deadline': abs_deadline,
-                    'job_id': f"J{job_counters[t.task_id]}"
-                })
-                next_arrival[t.task_id] += t.period
-                job_counters[t.task_id] += 1
-
-        # ۲. بررسی از دست رفتن موعد زمانی (Deadline Miss)
-        for job in ready_queue:
-            if current_time >= job['abs_deadline'] and job['rem_time'] > 0:
-                # اگر در عمل ددلاینی از دست برود (که با U <= 1 نباید برود)
-                return False, []
-
-        # ۳. انتخاب وظیفه بر اساس EDF (نزدیک‌ترین موعد زمانی مطلق)
-        if ready_queue:
-            # مرتب‌سازی بر اساس Absolute Deadline
-            ready_queue.sort(key=lambda x: x['abs_deadline'])
-            executing_job = ready_queue[0]
-
-            schedule_log.append({
-                'Time': current_time,
-                'Task_ID': executing_job['task_id'],
-                'Job_ID': executing_job['job_id'],
-                'Remaining_C': executing_job['rem_time'] - 1,
-                'Abs_Deadline': executing_job['abs_deadline']
-            })
-
-            executing_job['rem_time'] -= 1
-
-            # خروج از صف در صورت اتمام اجرا
-            if executing_job['rem_time'] == 0:
-                ready_queue.pop(0)
-        else:
-            schedule_log.append({
-                'Time': current_time,
-                'Task_ID': 'IDLE',
-                'Job_ID': '-',
-                'Remaining_C': 0,
-                'Abs_Deadline': '-'
-            })
-
-    return True, schedule_log
-
-
-# ==========================================
-# بخش ۱: تعاریف کلاس‌ها (Models)
+# Section 1: Class definitions (Models)
 # ==========================================
 
 class HardTask:
@@ -342,17 +45,17 @@ class IoTDevice:
         self.u_hard = 0.0
         self.u_server = 0.0
         self.is_hard_schedulable = False
-        self.offline_schedule_log = []  # ذخیره لاگ زمانبندی آفلاین
+        self.offline_schedule_log = []  # store offline schedule log
 
     def assign_hard_tasks(self, tasks):
         self.hard_tasks = tasks
         self.u_hard = sum(t.utilization for t in tasks)
         self.u_server = max(0.01, 1.0 - self.u_hard)
 
-        # بررسی تئوری
+        # theoretical check
         theoretical_check = self.u_hard <= 1.0
 
-        # بررسی عملی و تولید زمان‌بندی (اضافه شده برای رفع ایراد)
+        # practical check and generate offline schedule (added to ensure feasibility)
         if theoretical_check:
             practical_check, schedule = generate_offline_edf_schedule(self.hard_tasks, sim_window=500)
             self.is_hard_schedulable = practical_check
@@ -371,7 +74,7 @@ class EdgeServer:
 
 
 # ==========================================
-# بخش ۲: تولید داده و سناریوها (Generators)
+# Section 2: Data and scenario generators
 # ==========================================
 
 def uunifast(n, u_total):
@@ -386,7 +89,7 @@ def uunifast(n, u_total):
 
 
 def generate_scenario(scenario_name, num_iot, num_edge, hard_tasks_per_iot, simulation_time):
-    print(f"--- در حال تولید داده برای {scenario_name} ---")
+    print(f"--- Generating data for {scenario_name} ---")
     edge_servers = [EdgeServer(f"Edge_{i}", round(random.uniform(1.5, 4.0), 2)) for i in range(num_edge)]
     iot_devices = []
 
@@ -403,12 +106,13 @@ def generate_scenario(scenario_name, num_iot, num_edge, hard_tasks_per_iot, simu
             for j, u in enumerate(u_list):
                 period = random.randint(20, 200)
                 c = max(1, int(np.round(period * u)))
-                if c >= period: c = period - 1
+                if c >= period:
+                    c = period - 1
                 task = HardTask(f"{dev.device_id}_H_{j}", c, period)
                 hard_tasks.append(task)
                 total_u_temp += task.utilization
 
-            # گارانتی ریاضی + گارانتی شبیه‌سازی آفلاین
+            # mathematical guarantee + offline simulation guarantee
             if total_u_temp <= 1.0:
                 dev.assign_hard_tasks(hard_tasks)
                 if dev.is_hard_schedulable:
@@ -421,7 +125,8 @@ def generate_scenario(scenario_name, num_iot, num_edge, hard_tasks_per_iot, simu
         while curr_time < simulation_time:
             inter_arrival = int(np.random.exponential(mean_interarrival))
             curr_time += max(1, inter_arrival)
-            if curr_time > simulation_time: break
+            if curr_time > simulation_time:
+                break
 
             exec_time = random.randint(5, 25)
             deadline_rel = exec_time * random.uniform(1.5, 5.0)
@@ -436,7 +141,7 @@ def generate_scenario(scenario_name, num_iot, num_edge, hard_tasks_per_iot, simu
 
 
 # ==========================================
-# بخش ۳: شبیه‌ساز دقیق سیستم آنلاین (Global Simulator)
+# Section 3: Exact online system simulator (Global Simulator)
 # ==========================================
 
 class GlobalSimulator:
@@ -532,7 +237,7 @@ class GlobalSimulator:
 
 
 # ==========================================
-# بخش ۴: الگوریتم‌های پایه (Baselines)
+# Section 4: Baseline algorithms
 # ==========================================
 
 def run_baseline_itbs(simulator):
@@ -543,7 +248,8 @@ def run_baseline_itbs(simulator):
 def run_baseline_ga(simulator, pop_size=20, generations=10):
     tasks_list = simulator.all_soft_tasks
     num_genes = len(tasks_list)
-    if num_genes == 0: return [], 0
+    if num_genes == 0:
+        return [], 0
     num_servers = len(simulator.edge_servers)
     gene_options = [-1] + list(range(num_servers))
 
@@ -584,14 +290,14 @@ def run_baseline_ga(simulator, pop_size=20, generations=10):
 
 
 # ==========================================
-# بخش ۵: تولید خروجی‌ها (جداول و لاگ‌ها)
+# Section 5: Produce outputs (tables and logs)
 # ==========================================
 
 def export_tasks_and_schedules(iot_devices_map):
     all_tasks_data = []
 
-    # استخراج لاگ زمان‌بندی آفلاین فقط برای یک دستگاه نمونه (برای جلوگیری از حجم زیاد فایل)
-    # شما در گزارش پروژه می‌توانید به این فایل استناد کنید.
+    # Extract offline schedule log only for one sample device (to avoid large files)
+    # You can reference this file in the project report.
     sample_device_schedule = None
     sample_device_name = ""
 
@@ -616,18 +322,18 @@ def export_tasks_and_schedules(iot_devices_map):
                     "Deadline": s_task.absolute_deadline, "Period": "-", "Utilization": "-"
                 })
 
-    # ذخیره جدول وظایف
+    # Save tasks specification table
     pd.DataFrame(all_tasks_data).to_csv("Tasks_Specifications.csv", index=False, encoding='utf-8-sig')
-    print("✅ جدول مشخصات وظایف ذخیره شد.")
+    print("✅ Tasks specification table saved.")
 
-    # ذخیره لاگ زمان‌بندی نمونه
+    # Save a sample offline schedule log
     if sample_device_schedule:
         pd.DataFrame(sample_device_schedule).to_csv(f"Offline_Schedule_Sample_{sample_device_name}.csv", index=False)
-        print(f"✅ فایل لاگ اثبات زمان‌بندی آفلاین برای {sample_device_name} تولید شد.")
+        print(f"✅ Offline schedule proof log for {sample_device_name} has been generated.")
 
 
 # ==========================================
-# بخش ۶: تحلیل و رسم نمودارها
+# Section 6: Analysis and plotting
 # ==========================================
 
 def save_and_plot(all_results, all_iot_devices_map):
@@ -700,11 +406,309 @@ def save_and_plot(all_results, all_iot_devices_map):
     plt.savefig("6_Hard_Schedulability.png", dpi=300)
     plt.close()
 
-    print("✅ تمامی نمودارها با موفقیت تولید شدند.")
+    print("✅ All plots have been generated successfully.")
+
+# -----------------------
+# Policy Network (small MLP)
+# -----------------------
+class PolicyNet(nn.Module):
+    def __init__(self, input_dim, hidden_dim, output_dim):
+        super(PolicyNet, self).__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, output_dim)
+        )
+
+    def forward(self, x):
+        logits = self.net(x)
+        return logits  # we'll apply softmax outside when sampling
+
+
+# -----------------------
+# Helper: build state vector for a soft task
+# -----------------------
+def build_task_state(task, device_obj, edge_servers, sim_time):
+    # simple normalization; adjust if you change ranges
+    max_exec = 50.0
+    max_dead_mult = 200.0
+    max_arrival = sim_time
+    avg_edge_speed = np.mean([s.speed_factor for s in edge_servers]) if edge_servers else 1.0
+
+    s = np.array([
+        min(task.execution_time / max_exec, 1.0),
+        min(task.deadline_relative / max_dead_mult, 1.0),
+        min(task.arrival_time / max_arrival, 1.0),
+        min(device_obj.u_hard, 1.0),
+        min(device_obj.u_server, 1.0),
+        min(avg_edge_speed / 5.0, 1.0),  # assume speeds up to ~5
+        0.0  # reserved for future features (e.g., queue length)
+    ], dtype=np.float32)
+    return s
+
+
+# -----------------------
+# Episode rollout (policy acts sequentially on tasks)
+# -----------------------
+def rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0):
+    """
+    Returns:
+      decisions_dict, log_probs_list, probs_record
+    """
+    tasks_list = simulator.all_soft_tasks  # list of (SoftTask, idx)
+    decisions = {}
+    log_probs = []
+    probs_record = []
+
+    input_dim = 7
+    for (task, _) in tasks_list:
+        dev = device_map[task.origin_device]
+        state_vec = build_task_state(task, dev, simulator.edge_servers, sim_time)
+        state_t = torch.from_numpy(state_vec).unsqueeze(0)  # shape [1, input_dim]
+        logits = policy_net(state_t)  # shape [1, num_actions]
+
+        # create distribution (batch of size 1)
+        m = torch.distributions.Categorical(logits=logits)
+
+        # get probabilities for potential logging (numpy)
+        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy().flatten()
+        probs_record.append(probs)
+
+        # choose action (epsilon-greedy)
+        num_actions = logits.shape[-1]
+        if epsilon > 0.0 and random.random() < epsilon:
+            action = random.randrange(num_actions)
+        else:
+            # sample from the policy distribution
+            action = int(m.sample().item())
+
+        # compute log prob ALWAYS from the distribution, using a 1-D tensor for shape stability
+        action_tensor = torch.tensor([action], dtype=torch.long, device=logits.device)
+        logp = m.log_prob(action_tensor)  # returns shape [1]
+        logp = logp.squeeze()  # make it a 0-D tensor (scalar), consistent
+
+        # map action: 0 -> local (-1 for simulator), 1..N -> server index (action-1)
+        if action == 0:
+            decisions[task.task_id] = -1
+        else:
+            decisions[task.task_id] = action - 1
+
+        log_probs.append(logp)
+
+    return decisions, log_probs, probs_record
+
+
+# -----------------------
+# Reward function (episode-level)
+# -----------------------
+def compute_episode_reward(results, makespan, sim_time,
+                           lambda_off=0.2, lambda_mk=0.01):
+    if len(results) == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    avg_qos = np.mean([r['qos'] for r in results])
+    offload_ratio = np.mean([1.0 if r['is_offloaded'] else 0.0 for r in results])
+    norm_mk = makespan / float(sim_time)
+    reward = avg_qos - lambda_off * offload_ratio - lambda_mk * norm_mk
+    return reward, avg_qos, offload_ratio, norm_mk
+
+
+# -----------------------
+# Training loop (REINFORCE)
+# -----------------------
+def train_policy_on_simulator(simulator, device_map, sim_time,
+                              policy_net=None,
+                              episodes=300, batch_size=8,
+                              gamma=0.99, lr=1e-3,
+                              save_path="rl_policy.pt",
+                              print_every=20,
+                              lambda_off=0.2, lambda_mk=0.01,
+                              eps_start=0.2, eps_end=0.0, eps_decay=0.995):
+    num_actions = len(simulator.edge_servers) + 1
+    input_dim = 7
+    if policy_net is None:
+        policy_net = PolicyNet(input_dim=input_dim, hidden_dim=128, output_dim=num_actions)
+
+    optimizer = optim.Adam(policy_net.parameters(), lr=lr)
+    running_baseline = None
+    epsilon = eps_start
+
+    for ep in range(1, episodes + 1):
+        # rollout
+        decisions, log_probs, _ = rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=epsilon)
+
+        # If there were no soft tasks, skip update
+        if len(log_probs) == 0:
+            # still decay epsilon and optionally print
+            epsilon = max(eps_end, epsilon * eps_decay)
+            if ep % print_every == 0 or ep == 1:
+                print(f"[RL] Ep {ep}/{episodes}  skipped (no soft tasks).")
+            continue
+
+        # run simulator with decisions
+        results, makespan = simulator.run(decisions)
+
+        reward, avg_qos, offload_ratio, norm_mk = compute_episode_reward(results, makespan, sim_time,
+                                                                         lambda_off=lambda_off, lambda_mk=lambda_mk)
+
+        # running baseline for variance reduction (exponential moving average)
+        if running_baseline is None:
+            running_baseline = reward
+        else:
+            running_baseline = 0.9 * running_baseline + 0.1 * reward
+
+        advantage = reward - running_baseline
+
+        # Ensure we have a tensor of log_probs stacked (each is 0-D tensor) and compute loss
+        log_prob_tensor = torch.stack([lp for lp in log_probs])  # shape [N]
+        loss = - advantage * log_prob_tensor.sum()
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        # decay epsilon
+        epsilon = max(eps_end, epsilon * eps_decay)
+
+        if ep % print_every == 0 or ep == 1:
+            print(f"[RL] Ep {ep}/{episodes}  reward={reward:.4f}  avgQoS={avg_qos:.4f} offload%={100*offload_ratio:.1f} makespan={makespan:.1f}")
+
+    # save model
+    torch.save(policy_net.state_dict(), save_path)
+    print(f"[RL] Policy saved to {save_path}")
+    return policy_net
+
+
+# -----------------------
+# Evaluate trained policy (single eval)
+# -----------------------
+def evaluate_policy(policy_net, simulator, device_map, sim_time, n_runs=5):
+    all_results = []
+    all_metrics = []
+    for r in range(n_runs):
+        decisions, _, _ = rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0)
+        results, makespan = simulator.run(decisions)
+        reward, avg_qos, offload_ratio, norm_mk = compute_episode_reward(results, makespan, sim_time)
+        all_results.append(pd.DataFrame(results))
+        all_metrics.append({
+            "Avg_QoS": avg_qos,
+            "Offload_Ratio": offload_ratio * 100.0,
+            "Makespan": makespan,
+            "Reward": reward,
+            "NumTasks": len(results)
+        })
+    df_metrics = pd.DataFrame(all_metrics)
+    return all_results, df_metrics.mean().to_dict()
+
+
+# -----------------------
+# Integration helper: for a scenario, train & evaluate & return summary
+# -----------------------
+def run_rl_for_scenario(s_name, iot_devs, edge_srvs, sim_time,
+                        train_episodes=200, save_model_dir="models_rl"):
+    os.makedirs(save_model_dir, exist_ok=True)
+    sim = GlobalSimulator(iot_devs, edge_srvs, sim_time)
+    device_map = {d.device_id: d for d in iot_devs}
+    model_path = os.path.join(save_model_dir, f"policy_{s_name.replace(' ', '_')}.pt")
+
+    # create or load policy
+    policy = PolicyNet(input_dim=7, hidden_dim=128, output_dim=len(edge_srvs) + 1)
+    if os.path.exists(model_path):
+        try:
+            policy.load_state_dict(torch.load(model_path))
+            print(f"[RL] Loaded existing model for {s_name}.")
+        except Exception as e:
+            print("[RL] Failed to load model, training a new one:", e)
+            policy = train_policy_on_simulator(sim, device_map, sim_time, policy_net=None, episodes=train_episodes, save_path=model_path)
+    else:
+        policy = train_policy_on_simulator(sim, device_map, sim_time, policy_net=None, episodes=train_episodes, save_path=model_path)
+
+    # evaluate
+    raw_res_list, metrics = evaluate_policy(policy, sim, device_map, sim_time, n_runs=3)
+    # combine results for plotting compatibility with save_and_plot
+    combined_raw = pd.concat(raw_res_list, ignore_index=True) if raw_res_list else pd.DataFrame()
+    combined_raw["Scenario"] = s_name
+    combined_raw["Method"] = "ITBS + RL"
+
+    summary = {
+        "Scenario": s_name,
+        "Method": "ITBS + RL",
+        "Avg_QoS": metrics.get("Avg_QoS", 0),
+        "System_Makespan": metrics.get("Makespan", 0),
+        "Schedulability_Rate": (combined_raw["is_schedulable"].sum() / len(combined_raw)) * 100 if not combined_raw.empty else 0,
+        "Offload_Ratio": (combined_raw["is_offloaded"].sum() / len(combined_raw)) * 100 if not combined_raw.empty else 0,
+        "RawData": combined_raw
+    }
+    return summary, sim, policy
 
 
 # ==========================================
-# بدنه اصلی (Main Execution)
+# New section: Offline EDF simulator for hard periodic tasks
+# ==========================================
+def generate_offline_edf_schedule(hard_tasks, sim_window=500):
+    """
+    This function is a tick-by-tick simulator for a preemptive EDF scheduler.
+    It simulates hard periodic tasks over a time window and guarantees no deadlines are missed.
+    The output of this function serves as the "provided offline schedule" required by the project.
+    """
+    schedule_log = []
+    ready_queue = []
+    next_arrival = {t.task_id: 0 for t in hard_tasks}
+    job_counters = {t.task_id: 1 for t in hard_tasks}
+
+    for current_time in range(sim_window):
+        # 1. Check arrival of new job instances from periodic tasks
+        for t in hard_tasks:
+            if current_time == next_arrival[t.task_id]:
+                abs_deadline = current_time + t.period
+                ready_queue.append({
+                    'task_id': t.task_id,
+                    'rem_time': t.execution_time,
+                    'abs_deadline': abs_deadline,
+                    'job_id': f"J{job_counters[t.task_id]}"
+                })
+                next_arrival[t.task_id] += t.period
+                job_counters[t.task_id] += 1
+
+        # 2. Check for missed deadlines (Deadline Miss)
+        for job in ready_queue:
+            if current_time >= job['abs_deadline'] and job['rem_time'] > 0:
+                # If a deadline is missed (shouldn't happen if U <= 1 and tasks are properly generated)
+                return False, []
+
+        # 3. Select job based on EDF (earliest absolute deadline)
+        if ready_queue:
+            # sort by absolute deadline
+            ready_queue.sort(key=lambda x: x['abs_deadline'])
+            executing_job = ready_queue[0]
+
+            schedule_log.append({
+                'Time': current_time,
+                'Task_ID': executing_job['task_id'],
+                'Job_ID': executing_job['job_id'],
+                'Remaining_C': executing_job['rem_time'] - 1,
+                'Abs_Deadline': executing_job['abs_deadline']
+            })
+
+            executing_job['rem_time'] -= 1
+
+            # remove from queue when finished
+            if executing_job['rem_time'] == 0:
+                ready_queue.pop(0)
+        else:
+            schedule_log.append({
+                'Time': current_time,
+                'Task_ID': 'IDLE',
+                'Job_ID': '-',
+                'Remaining_C': 0,
+                'Abs_Deadline': '-'
+            })
+
+    return True, schedule_log
+
+# ==========================================
+# Main Execution
 # ==========================================
 
 if __name__ == "__main__":
@@ -713,10 +717,10 @@ if __name__ == "__main__":
     iot_devices_map = {}
 
     scenarios_to_run = [
-        {"name": "Scen_A_30IoT_5Edge",  "iot": 30,  "edge": 5},
+        {"name": "Scen_A_30IoT_5Edge", "iot": 30, "edge": 5},
         {"name": "Scen_B_100IoT_1Edge", "iot": 100, "edge": 1},
         {"name": "Scen_C_100IoT_5Edge", "iot": 100, "edge": 5},
-        {"name": "Scen_D_100IoT_10Edge","iot": 100, "edge": 10}
+        {"name": "Scen_D_100IoT_10Edge", "iot": 100, "edge": 10}
     ]
 
     for sc in scenarios_to_run:

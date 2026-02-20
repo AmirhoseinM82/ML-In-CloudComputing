@@ -359,6 +359,8 @@ def save_and_plot(all_results, all_iot_devices_map):
     plt.savefig("2_Tasks_QoS_Distribution.png", dpi=300)
     plt.close()
 
+    
+
     plt.figure(figsize=(10, 6))
     sns.barplot(x="Scenario", y="System_Makespan", hue="Method", data=df, palette="magma")
     plt.title("System Makespan (Time to Complete All Tasks)")

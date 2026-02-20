@@ -59,7 +59,7 @@ def build_task_state(task, device_obj, edge_servers, sim_time):
 def rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0):
     """
     Returns:
-      decisions_dict, log_probs_list
+      decisions_dict, log_probs_list, probs_record
     """
     tasks_list = simulator.all_soft_tasks  # list of (SoftTask, idx)
     decisions = {}
@@ -71,17 +71,27 @@ def rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0):
         dev = device_map[task.origin_device]
         state_vec = build_task_state(task, dev, simulator.edge_servers, sim_time)
         state_t = torch.from_numpy(state_vec).unsqueeze(0)  # shape [1, input_dim]
-        logits = policy_net(state_t)
-        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy().flatten()
+        logits = policy_net(state_t)  # shape [1, num_actions]
 
-        # epsilon-greedy exploration optional
+        # create distribution (batch of size 1)
+        m = torch.distributions.Categorical(logits=logits)
+
+        # get probs for potential logging (numpy)
+        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy().flatten()
+        probs_record.append(probs)
+
+        # choose action (epsilon-greedy)
+        num_actions = logits.shape[-1]
         if epsilon > 0.0 and random.random() < epsilon:
-            action = random.randrange(len(probs))
-            logp = torch.log(torch.tensor(probs[action] + 1e-12))
+            action = random.randrange(num_actions)
         else:
-            m = torch.distributions.Categorical(logits=logits)
+            # sample from the policy distribution
             action = int(m.sample().item())
-            logp = m.log_prob(torch.tensor(action))
+
+        # compute log prob ALWAYS from the distribution, using a 1-D tensor for shape stability
+        action_tensor = torch.tensor([action], dtype=torch.long, device=logits.device)
+        logp = m.log_prob(action_tensor)  # returns shape [1]
+        logp = logp.squeeze()  # make it a 0-D tensor (scalar), consistent
 
         # map action: 0 -> local (-1 for simulator), 1..N -> server index (action-1)
         if action == 0:
@@ -90,7 +100,6 @@ def rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=0.0):
             decisions[task.task_id] = action - 1
 
         log_probs.append(logp)
-        probs_record.append(probs)
 
     return decisions, log_probs, probs_record
 
@@ -132,6 +141,16 @@ def train_policy_on_simulator(simulator, device_map, sim_time,
     for ep in range(1, episodes + 1):
         # rollout
         decisions, log_probs, _ = rollout_episode(policy_net, simulator, sim_time, device_map, epsilon=epsilon)
+
+        # If there were no soft tasks, skip update
+        if len(log_probs) == 0:
+            # still might want to evaluate simulator or decay epsilon
+            epsilon = max(eps_end, epsilon * eps_decay)
+            if ep % print_every == 0 or ep == 1:
+                print(f"[RL] Ep {ep}/{episodes}  skipped (no soft tasks).")
+            continue
+
+        # run sim with decisions
         results, makespan = simulator.run(decisions)
 
         reward, avg_qos, offload_ratio, norm_mk = compute_episode_reward(results, makespan, sim_time,
@@ -145,8 +164,10 @@ def train_policy_on_simulator(simulator, device_map, sim_time,
 
         advantage = reward - running_baseline
 
-        # policy gradient loss: - advantage * sum(log_probs)
-        loss = - advantage * torch.stack(log_probs).sum()
+        # Ensure we have a tensor of log_probs stacked (each is 0-D tensor) and compute loss
+        log_prob_tensor = torch.stack([lp for lp in log_probs])  # shape [N]
+        loss = - advantage * log_prob_tensor.sum()
+
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -161,7 +182,6 @@ def train_policy_on_simulator(simulator, device_map, sim_time,
     torch.save(policy_net.state_dict(), save_path)
     print(f"[RL] policy saved to {save_path}")
     return policy_net
-
 
 # -----------------------
 # Evaluate trained policy (single eval)
@@ -693,53 +713,65 @@ if __name__ == "__main__":
     iot_devices_map = {}
 
     scenarios_to_run = [
-        {"name": "Scen_A (30 IoT, 5 Edge)", "iot": 30, "edge": 5},
-        {"name": "Scen_B (100 IoT, 1 Edge)", "iot": 100, "edge": 1},
-        {"name": "Scen_B (100 IoT, 5 Edge)", "iot": 100, "edge": 5},
-        {"name": "Scen_B (100 IoT, 10 Edge)", "iot": 100, "edge": 10}
+        {"name": "Scen_A_30IoT_5Edge",  "iot": 30,  "edge": 5},
+        {"name": "Scen_B_100IoT_1Edge", "iot": 100, "edge": 1},
+        {"name": "Scen_C_100IoT_5Edge", "iot": 100, "edge": 5},
+        {"name": "Scen_D_100IoT_10Edge","iot": 100, "edge": 10}
     ]
 
     for sc in scenarios_to_run:
         s_name = sc["name"]
-        iot_devs, edge_srvs = generate_scenario(s_name, num_iot=sc["iot"], num_edge=sc["edge"], hard_tasks_per_iot=20,
-                                                simulation_time=SIMULATION_TIME)
+        print(f"\n--- Generating scenario: {s_name} ---")
+        iot_devs, edge_srvs = generate_scenario(s_name, num_iot=sc["iot"], num_edge=sc["edge"],
+                                                hard_tasks_per_iot=20, simulation_time=SIMULATION_TIME)
         iot_devices_map[s_name] = iot_devs
 
+        # single simulator instance for baselines
         sim = GlobalSimulator(iot_devs, edge_srvs, SIMULATION_TIME)
 
-        print(f"[{s_name}] در حال اجرای Baseline 2 (Pure ITBS)...")
+        # --- Baseline: Pure ITBS ---
+        print(f"[{s_name}] اجرای Baseline 2 (Pure ITBS)...")
         res_itbs, makespan_itbs = run_baseline_itbs(sim)
 
-        print(f"[{s_name}] در حال اجرای Baseline 1 (Genetic Algorithm)...")
+        # --- Baseline: Genetic Algorithm ---
+        print(f"[{s_name}] اجرای Baseline 1 (Genetic Algorithm)...")
         res_ga, makespan_ga = run_baseline_ga(sim, pop_size=20, generations=10)
 
-        # بعد از تولید scenario و قبل/بعد از اجرای Baselines:
-        summary_rl, sim_obj, policy = run_rl_for_scenario(s_name, iot_devs, edge_srvs, SIMULATION_TIME, train_episodes=250)
-        # append summary_rl به summary_results همانند دو روش پایه
-        summary_results.append(summary_rl)
-
-        for method, raw_res, sys_makespan in [
+        # افزودن نتایج Baselines به summary_results (همراه RawData)
+        for method_name, raw_res, sys_mk in [
             ("Base 2: Pure ITBS", res_itbs, makespan_itbs),
             ("Base 1: GA", res_ga, makespan_ga)
         ]:
             df_raw = pd.DataFrame(raw_res)
             df_raw["Scenario"] = s_name
-            df_raw["Method"] = method
+            df_raw["Method"] = method_name
 
             summary_results.append({
                 "Scenario": s_name,
-                "Method": method,
+                "Method": method_name,
                 "Avg_QoS": df_raw["qos"].mean() if not df_raw.empty else 0,
-                "System_Makespan": sys_makespan,
+                "System_Makespan": sys_mk,
                 "Schedulability_Rate": (df_raw["is_schedulable"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
                 "Offload_Ratio": (df_raw["is_offloaded"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
                 "RawData": df_raw
             })
 
+        # --- Phase 2: ITBS + RL ---
+        print(f"[{s_name}] آموزش و ارزیابی ITBS + RL ...")
+        summary_rl, sim_obj, policy = run_rl_for_scenario(s_name, iot_devs, edge_srvs, SIMULATION_TIME, train_episodes=250)
+
+        # اطمینان از اینکه RawData شامل ستون Scenario و Method هست
+        if "RawData" in summary_rl and not summary_rl["RawData"].empty:
+            summary_rl["RawData"]["Scenario"] = s_name
+            summary_rl["RawData"]["Method"] = "ITBS + RL"
+
+        summary_results.append(summary_rl)
+
+    # ذخیره جداول و نمودارها
     print("\n--- در حال تولید فایل‌ها و نمودارها ---")
     export_tasks_and_schedules(iot_devices_map)
     save_and_plot(summary_results, iot_devices_map)
 
     print("\n--- خلاصه نتایج متریک‌های ارزیابی ---")
-    df_summary = pd.DataFrame(summary_results).drop(columns=['RawData'])
+    df_summary = pd.DataFrame(summary_results).drop(columns=["RawData"])
     print(df_summary.to_string(index=False))

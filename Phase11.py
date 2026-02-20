@@ -802,7 +802,7 @@ if __name__ == "__main__":
             iot_devs,
             edge_srvs,
             SIMULATION_TIME,
-            train_episodes=250
+            train_episodes=500
         )
 
         # Ensure RawData contains Scenario and Method columns

@@ -722,22 +722,29 @@ if __name__ == "__main__":
     for sc in scenarios_to_run:
         s_name = sc["name"]
         print(f"\n--- Generating scenario: {s_name} ---")
-        iot_devs, edge_srvs = generate_scenario(s_name, num_iot=sc["iot"], num_edge=sc["edge"],
-                                                hard_tasks_per_iot=20, simulation_time=SIMULATION_TIME)
+
+        iot_devs, edge_srvs = generate_scenario(
+            s_name,
+            num_iot=sc["iot"],
+            num_edge=sc["edge"],
+            hard_tasks_per_iot=20,
+            simulation_time=SIMULATION_TIME
+        )
+
         iot_devices_map[s_name] = iot_devs
 
-        # single simulator instance for baselines
+        # Create a single simulator instance for baseline evaluations
         sim = GlobalSimulator(iot_devs, edge_srvs, SIMULATION_TIME)
 
-        # --- Baseline: Pure ITBS ---
-        print(f"[{s_name}] اجرای Baseline 2 (Pure ITBS)...")
+        # --- Baseline 2: Pure ITBS ---
+        print(f"[{s_name}] Running Baseline 2 (Pure ITBS)...")
         res_itbs, makespan_itbs = run_baseline_itbs(sim)
 
-        # --- Baseline: Genetic Algorithm ---
-        print(f"[{s_name}] اجرای Baseline 1 (Genetic Algorithm)...")
+        # --- Baseline 1: Genetic Algorithm ---
+        print(f"[{s_name}] Running Baseline 1 (Genetic Algorithm)...")
         res_ga, makespan_ga = run_baseline_ga(sim, pop_size=20, generations=10)
 
-        # افزودن نتایج Baselines به summary_results (همراه RawData)
+        # Add baseline results to summary_results (including raw task-level data)
         for method_name, raw_res, sys_mk in [
             ("Base 2: Pure ITBS", res_itbs, makespan_itbs),
             ("Base 1: GA", res_ga, makespan_ga)
@@ -751,27 +758,40 @@ if __name__ == "__main__":
                 "Method": method_name,
                 "Avg_QoS": df_raw["qos"].mean() if not df_raw.empty else 0,
                 "System_Makespan": sys_mk,
-                "Schedulability_Rate": (df_raw["is_schedulable"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
-                "Offload_Ratio": (df_raw["is_offloaded"].sum() / len(df_raw)) * 100 if not df_raw.empty else 0,
+                "Schedulability_Rate": (
+                    (df_raw["is_schedulable"].sum() / len(df_raw)) * 100
+                    if not df_raw.empty else 0
+                ),
+                "Offload_Ratio": (
+                    (df_raw["is_offloaded"].sum() / len(df_raw)) * 100
+                    if not df_raw.empty else 0
+                ),
                 "RawData": df_raw
             })
 
-        # --- Phase 2: ITBS + RL ---
-        print(f"[{s_name}] آموزش و ارزیابی ITBS + RL ...")
-        summary_rl, sim_obj, policy = run_rl_for_scenario(s_name, iot_devs, edge_srvs, SIMULATION_TIME, train_episodes=250)
+        # --- Phase 2: ITBS + Reinforcement Learning ---
+        print(f"[{s_name}] Training and evaluating ITBS + RL...")
+        summary_rl, sim_obj, policy = run_rl_for_scenario(
+            s_name,
+            iot_devs,
+            edge_srvs,
+            SIMULATION_TIME,
+            train_episodes=250
+        )
 
-        # اطمینان از اینکه RawData شامل ستون Scenario و Method هست
+        # Ensure RawData contains Scenario and Method columns
         if "RawData" in summary_rl and not summary_rl["RawData"].empty:
             summary_rl["RawData"]["Scenario"] = s_name
             summary_rl["RawData"]["Method"] = "ITBS + RL"
 
         summary_results.append(summary_rl)
 
-    # ذخیره جداول و نمودارها
-    print("\n--- در حال تولید فایل‌ها و نمودارها ---")
+    # Save result tables and generate plots
+    print("\n--- Generating output files and plots ---")
     export_tasks_and_schedules(iot_devices_map)
     save_and_plot(summary_results, iot_devices_map)
 
-    print("\n--- خلاصه نتایج متریک‌های ارزیابی ---")
+    # Print final evaluation summary
+    print("\n--- Summary of Evaluation Metrics ---")
     df_summary = pd.DataFrame(summary_results).drop(columns=["RawData"])
     print(df_summary.to_string(index=False))
